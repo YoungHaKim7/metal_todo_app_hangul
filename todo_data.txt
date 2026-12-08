@@ -1,0 +1,7 @@
+window: 1461 640
+[ ] [U] Write a Metal shader
+[ ] [U] 정보 입력이 많이 들어도 다 되나?
+[ ] [N] 너무 좋구만
+[ ] [N] 입력 완료
+[ ] [N] test
+[ ] [N] Buy a magical keyboard

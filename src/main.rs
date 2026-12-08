@@ -5,10 +5,16 @@ mod gui;
 /// macOS never does it for us; see the module docs).
 mod hangul;
 
-const W: f64 = 560.0;
-const H: f64 = 640.0;
+use std::fs;
+use std::path::Path;
+
+const DEFAULT_W: f64 = 560.0;
+const DEFAULT_H: f64 = 640.0;
+const MIN_W: f64 = 360.0;
+const MIN_H: f64 = 320.0;
 const MAX_INPUT_CHARS: usize = 40;
 const MIN_INPUT_TEXT_SIZE: f32 = 1.5;
+const DATA_FILE: &str = "todo_data.txt";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Priority {
@@ -41,6 +47,23 @@ impl Priority {
             Priority::Urgent => Priority::Normal,
         }
     }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Priority::Urgent => "U",
+            Priority::Second => "S",
+            Priority::Normal => "N",
+        }
+    }
+
+    fn from_tag(s: &str) -> Option<Priority> {
+        match s {
+            "U" => Some(Priority::Urgent),
+            "S" => Some(Priority::Second),
+            "N" => Some(Priority::Normal),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +78,8 @@ struct Todo {
     selected: usize,
     input: String,
     input_priority: Priority,
+    window_w: f64,
+    window_h: f64,
 }
 
 impl Todo {
@@ -81,7 +106,84 @@ impl Todo {
             selected: 0,
             input: String::new(),
             input_priority: Priority::Normal,
+            window_w: DEFAULT_W,
+            window_h: DEFAULT_H,
         }
+    }
+
+    fn serialize(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "window: {} {}\n",
+            self.window_w.round() as u32,
+            self.window_h.round() as u32
+        ));
+        for task in &self.tasks {
+            let done_mark = if task.done { "x" } else { " " };
+            let clean_text = task.text.replace(['\r', '\n'], " ");
+            out.push_str(&format!(
+                "[{done_mark}] [{}] {clean_text}\n",
+                task.priority.tag()
+            ));
+        }
+        out
+    }
+
+    fn deserialize(content: &str) -> Todo {
+        let mut window_w = DEFAULT_W;
+        let mut window_h = DEFAULT_H;
+        let mut tasks = Vec::new();
+
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("window:") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(w), Some(h)) = (
+                    parts.next().and_then(|s| s.parse::<f64>().ok()),
+                    parts.next().and_then(|s| s.parse::<f64>().ok()),
+                ) {
+                    window_w = w.max(MIN_W);
+                    window_h = h.max(MIN_H);
+                }
+                continue;
+            }
+            let (done, rest) = if let Some(r) = line.strip_prefix("[x] ") {
+                (true, r)
+            } else if let Some(r) = line.strip_prefix("[ ] ") {
+                (false, r)
+            } else {
+                continue;
+            };
+            if let Some(rest) = rest.strip_prefix('[')
+                && let Some((tag, text)) = rest.split_once("] ")
+                && let Some(priority) = Priority::from_tag(tag)
+            {
+                tasks.push(Task {
+                    text: text.to_string(),
+                    done,
+                    priority,
+                });
+            }
+        }
+
+        Todo {
+            tasks,
+            selected: 0,
+            input: String::new(),
+            input_priority: Priority::Normal,
+            window_w,
+            window_h,
+        }
+    }
+
+    fn load_from(path: &Path) -> Todo {
+        match fs::read_to_string(path) {
+            Ok(content) => Todo::deserialize(&content),
+            Err(_) => Todo::new(),
+        }
+    }
+
+    fn save_to(&self, path: &Path) {
+        let _ = fs::write(path, self.serialize());
     }
 
     fn clamp_selected(&mut self) {
@@ -92,8 +194,8 @@ impl Todo {
         }
     }
 
-    fn add_task(&mut self) {
-        if !self.input.trim().is_empty() {
+    fn add_task(&mut self) -> bool {
+        let added = if !self.input.trim().is_empty() {
             let task = Task {
                 text: self.input.clone(),
                 done: false,
@@ -109,8 +211,12 @@ impl Todo {
             };
             self.tasks.insert(insert_idx, task);
             self.selected = insert_idx;
-        }
+            true
+        } else {
+            false
+        };
         self.input.clear();
+        added
     }
 
     fn backspace(&mut self) {
@@ -118,14 +224,16 @@ impl Todo {
         self.input.pop();
     }
 
-    fn clear_completed(&mut self) {
+    fn clear_completed(&mut self) -> bool {
+        let before = self.tasks.len();
         self.tasks.retain(|t| !t.done);
         self.clamp_selected();
+        self.tasks.len() != before
     }
 
-    fn cycle_priority(&mut self, idx: usize) {
+    fn cycle_priority(&mut self, idx: usize) -> bool {
         let Some(task) = self.tasks.get_mut(idx) else {
-            return;
+            return false;
         };
         task.priority = task.priority.next();
         if task.priority == Priority::Urgent && idx > 0 {
@@ -135,35 +243,48 @@ impl Todo {
         } else {
             self.selected = idx;
         }
+        true
     }
 
-    fn move_up(&mut self, idx: usize) {
+    fn move_up(&mut self, idx: usize) -> bool {
         if idx > 0 && idx < self.tasks.len() {
             self.tasks.swap(idx, idx - 1);
             self.selected = idx - 1;
+            true
+        } else {
+            false
         }
     }
 
-    fn move_down(&mut self, idx: usize) {
+    fn move_down(&mut self, idx: usize) -> bool {
         if idx + 1 < self.tasks.len() {
             self.tasks.swap(idx, idx + 1);
             self.selected = idx + 1;
+            true
+        } else {
+            false
         }
     }
 
-    fn move_to_top(&mut self, idx: usize) {
+    fn move_to_top(&mut self, idx: usize) -> bool {
         if idx > 0 && idx < self.tasks.len() {
             let task = self.tasks.remove(idx);
             self.tasks.insert(0, task);
             self.selected = 0;
+            true
+        } else {
+            false
         }
     }
 
-    fn move_to_bottom(&mut self, idx: usize) {
+    fn move_to_bottom(&mut self, idx: usize) -> bool {
         if idx + 1 < self.tasks.len() {
             let task = self.tasks.remove(idx);
             self.tasks.push(task);
             self.selected = self.tasks.len() - 1;
+            true
+        } else {
+            false
         }
     }
 }
@@ -183,10 +304,28 @@ enum RowAction {
 }
 
 fn main() {
-    let mut todo = Todo::new();
-    let app = gui::App::new_points("081 - Todo App", W, H);
+    let data_path = Path::new(DATA_FILE);
+    let harness_active = std::env::var_os("METAL_GUI_FRAMES").is_some()
+        || std::env::var_os("METAL_GUI_SHOT_DIR").is_some();
+    let mut todo = if harness_active {
+        Todo::new()
+    } else {
+        Todo::load_from(data_path)
+    };
+    let app = gui::App::new_points("081 - Todo App", todo.window_w, todo.window_h);
     app.run(move |f| {
         f.set_clear(gui::Color::rgb(0.10, 0.10, 0.14));
+
+        let mut dirty = false;
+        let win_w = f.width;
+        let win_h = f.height;
+        if (win_w as f64 - todo.window_w).abs() >= 1.0
+            || (win_h as f64 - todo.window_h).abs() >= 1.0
+        {
+            todo.window_w = (win_w as f64).max(MIN_W);
+            todo.window_h = (win_h as f64).max(MIN_H);
+            dirty = true;
+        }
 
         let (mx, my) = f.mouse();
         let clicked = f.input.mouse_pressed();
@@ -201,7 +340,7 @@ fn main() {
         let done_count = todo.tasks.iter().filter(|t| t.done).count();
         let stats = format!("{} DONE / {} TOTAL", done_count, todo.tasks.len());
         f.text(
-            W as f32 - margin - f.text_width(2.5, &stats),
+            win_w - margin - f.text_width(2.5, &stats),
             34.0,
             2.5,
             &stats,
@@ -216,7 +355,7 @@ fn main() {
         let in_rect = (
             margin,
             top - input_h - 8.0,
-            W as f32 - 2.0 * margin - prio_total_w - 10.0,
+            (win_w - 2.0 * margin - prio_total_w - 10.0).max(80.0),
             input_h,
         );
         f.rect(
@@ -281,7 +420,7 @@ fn main() {
             }
         }
 
-        let max_input_text_w = in_rect.2 - 24.0;
+        let max_input_text_w = (in_rect.2 - 24.0).max(20.0);
         let prompt = "> ";
         let cursor = if (f.time % 1.0) < 0.5 { "_" } else { " " };
         let line = format!("{prompt}{}{cursor}", todo.input);
@@ -299,8 +438,8 @@ fn main() {
         );
 
         // Task rows.
-        let list_bottom_limit = H as f32 - 98.0;
-        let row_w = W as f32 - 2.0 * margin;
+        let list_bottom_limit = win_h - 98.0;
+        let row_w = (win_w - 2.0 * margin).max(120.0);
         let icon_w = 24.0;
         let icon_h = 26.0;
         let icon_gap = 4.0;
@@ -375,7 +514,7 @@ fn main() {
 
             // Task text + strikethrough when done.
             let text_x = margin + 68.0;
-            let max_task_w = icons_start_x - text_x - 8.0;
+            let max_task_w = (icons_start_x - text_x - 8.0).max(20.0);
             let mut task_size = 2.5;
             while task_size > 1.25 && f.text_width(task_size, &task.text) > max_task_w {
                 task_size -= 0.25;
@@ -461,20 +600,21 @@ fn main() {
                     todo.selected = i;
                     if let Some(t) = todo.tasks.get_mut(i) {
                         t.done = !t.done;
+                        dirty = true;
                     }
                 }
-                RowAction::CyclePriority(i) => todo.cycle_priority(i),
-                RowAction::MoveTop(i) => todo.move_to_top(i),
-                RowAction::MoveUp(i) => todo.move_up(i),
-                RowAction::MoveDown(i) => todo.move_down(i),
-                RowAction::MoveBottom(i) => todo.move_to_bottom(i),
+                RowAction::CyclePriority(i) => dirty |= todo.cycle_priority(i),
+                RowAction::MoveTop(i) => dirty |= todo.move_to_top(i),
+                RowAction::MoveUp(i) => dirty |= todo.move_up(i),
+                RowAction::MoveDown(i) => dirty |= todo.move_down(i),
+                RowAction::MoveBottom(i) => dirty |= todo.move_to_bottom(i),
             }
         }
 
         // Empty state.
         if todo.tasks.is_empty() {
             f.text_center(
-                f.width * 0.5,
+                win_w * 0.5,
                 top + 60.0,
                 3.0,
                 "NOTHING TO DO. TYPE A TASK AND PRESS ENTER.",
@@ -484,8 +624,8 @@ fn main() {
 
         // Bottom button: delete all completed tasks.
         let clear_btn_h = 34.0;
-        let clear_btn_y = H as f32 - 86.0;
-        let clear_btn_w = W as f32 - 2.0 * margin;
+        let clear_btn_y = win_h - 86.0;
+        let clear_btn_w = (win_w - 2.0 * margin).max(120.0);
         let clear_hovered = point_in_rect(mx, my, margin, clear_btn_y, clear_btn_w, clear_btn_h);
         let clear_enabled = done_count > 0;
         let clear_bg = if !clear_enabled {
@@ -522,7 +662,7 @@ fn main() {
             },
         );
         if clicked && clear_hovered && clear_enabled {
-            todo.clear_completed();
+            dirty |= todo.clear_completed();
         }
 
         // Keyboard + pasteboard text: restrict input so it never overflows
@@ -551,7 +691,7 @@ fn main() {
             todo.input.clear();
         }
         if f.input.key_pressed(gui::key::ENTER) {
-            todo.add_task();
+            dirty |= todo.add_task();
         }
         if f.input.key_pressed(gui::key::BACKSPACE) {
             todo.backspace();
@@ -572,6 +712,7 @@ fn main() {
             && let Some(t) = todo.tasks.get_mut(todo.selected)
         {
             t.done = !t.done;
+            dirty = true;
         }
 
         if f.input.key_pressed(gui::key::D)
@@ -581,18 +722,23 @@ fn main() {
         {
             todo.tasks.remove(todo.selected);
             todo.clamp_selected();
+            dirty = true;
+        }
+
+        if dirty && !harness_active {
+            todo.save_to(data_path);
         }
 
         f.text(
             margin,
-            H as f32 - 38.0,
+            win_h - 38.0,
             1.75,
             "TYPE + ENTER ADD - CLICK BADGE PRIORITY - SPACE TOGGLE - D DELETE",
             gui::Color::GRAY,
         );
         f.text(
             margin,
-            H as f32 - 20.0,
+            win_h - 20.0,
             1.75,
             "CMD+C COPY - CMD+V PASTE - CMD+X CUT - LOWERCASE + KOREAN OK",
             gui::Color::GRAY,
@@ -619,7 +765,7 @@ mod tests {
         todo.tasks[0].done = true;
         todo.tasks[1].done = true;
         todo.tasks[2].done = false;
-        todo.clear_completed();
+        assert!(todo.clear_completed());
         assert_eq!(todo.tasks.len(), 1);
         assert_eq!(todo.tasks[0].text, "Buy a magical keyboard");
         assert!(!todo.tasks[0].done);
@@ -630,7 +776,7 @@ mod tests {
         let mut todo = Todo::new();
         todo.input = "Server down".to_string();
         todo.input_priority = Priority::Urgent;
-        todo.add_task();
+        assert!(todo.add_task());
         assert_eq!(todo.tasks[0].text, "Server down");
         assert_eq!(todo.tasks[0].priority, Priority::Urgent);
     }
@@ -639,7 +785,7 @@ mod tests {
     fn cycling_priority_to_urgent_moves_to_top() {
         let mut todo = Todo::new();
         // Index 1 starts as Second -> next is Urgent.
-        todo.cycle_priority(1);
+        assert!(todo.cycle_priority(1));
         assert_eq!(todo.tasks[0].text, "Ship the ObjC ABI layer");
         assert_eq!(todo.tasks[0].priority, Priority::Urgent);
     }
@@ -647,13 +793,32 @@ mod tests {
     #[test]
     fn reorder_operations_work() {
         let mut todo = Todo::new();
-        todo.move_down(0);
+        assert!(todo.move_down(0));
         assert_eq!(todo.tasks[1].text, "Write a Metal shader");
-        todo.move_up(1);
+        assert!(todo.move_up(1));
         assert_eq!(todo.tasks[0].text, "Write a Metal shader");
-        todo.move_to_bottom(0);
+        assert!(todo.move_to_bottom(0));
         assert_eq!(todo.tasks[2].text, "Write a Metal shader");
-        todo.move_to_top(2);
+        assert!(todo.move_to_top(2));
         assert_eq!(todo.tasks[0].text, "Write a Metal shader");
+    }
+
+    #[test]
+    fn serialize_and_deserialize_roundtrip_tasks_and_window_size() {
+        let mut todo = Todo::new();
+        todo.window_w = 720.0;
+        todo.window_h = 800.0;
+        todo.tasks.push(Task {
+            text: "한글 할 일 테스트".to_string(),
+            done: false,
+            priority: Priority::Urgent,
+        });
+
+        let txt = todo.serialize();
+        let loaded = Todo::deserialize(&txt);
+
+        assert_eq!(loaded.window_w, 720.0);
+        assert_eq!(loaded.window_h, 800.0);
+        assert_eq!(loaded.tasks, todo.tasks);
     }
 }
